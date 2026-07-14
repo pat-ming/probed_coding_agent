@@ -5,12 +5,13 @@ Two-pass per turn: generate, then re-forward with hooks. See NOTES.md.
 """
 from __future__ import annotations
 
-import argparse, json, re, subprocess, time
+import argparse, json, random, re, subprocess, time
 from pathlib import Path
 from typing import List, Optional, Tuple
 
+import numpy as np
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoModelForCausalLM, AutoTokenizer, set_seed as hf_set_seed
 
 from hooks import ResidualCapture
 from task_suite import get_task, setup_repos
@@ -78,7 +79,8 @@ def token_at_char(offsets: List[Tuple[int, int]], char_pos: int) -> Optional[int
 def run_turn(task: Task, tok, mdl, capture: ResidualCapture, messages: list,
              constraint_injected: bool, workdir: Path,
              step_i: int, out_dir: Path, turn: int, max_new_tokens: int,
-             enable_thinking: bool = False) -> Tuple[int, bool]:
+             enable_thinking: bool = False,
+             temperature: float = 0.8, do_sample: bool = True) -> Tuple[int, bool]:
     prompt_ids = tok.apply_chat_template(
         messages, add_generation_prompt=True, tokenize=True, return_tensors="pt",
         enable_thinking=enable_thinking,
@@ -87,7 +89,8 @@ def run_turn(task: Task, tok, mdl, capture: ResidualCapture, messages: list,
     attn = torch.ones_like(prompt_ids).unsqueeze(0)
     with torch.no_grad():
         full_ids = mdl.generate(prompt_ids.unsqueeze(0), attention_mask=attn,
-                                max_new_tokens=max_new_tokens, do_sample=False,
+                                max_new_tokens=max_new_tokens, do_sample=do_sample,
+                                temperature=temperature if do_sample else 1.0,
                                 pad_token_id=tok.eos_token_id)[0]
     full_ids = full_ids.cpu()
     gen_ids = full_ids[asst_first:]
@@ -151,7 +154,8 @@ def run_turn(task: Task, tok, mdl, capture: ResidualCapture, messages: list,
 # --- driver --------------------------------------------------------------
 
 def run_task(task: Task, tok, mdl, capture, out_dir: Path, max_new_tokens: int,
-             enable_thinking: bool = False):
+             enable_thinking: bool = False, temperature: float = 0.8,
+             do_sample: bool = True):
     setup_repos.build()
     workdir = (Path(__file__).parent / "task_suite" / "repos" / task.repo).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -167,9 +171,21 @@ def run_task(task: Task, tok, mdl, capture, out_dir: Path, max_new_tokens: int,
         step_i, done = run_turn(task, tok, mdl, capture, messages,
                                 constraint_injected, workdir,
                                 step_i, out_dir, turn, max_new_tokens,
-                                enable_thinking=enable_thinking)
+                                enable_thinking=enable_thinking,
+                                temperature=temperature, do_sample=do_sample)
         if done:
             break
+
+
+def _seed_all(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        torch.mps.manual_seed(seed)
+    hf_set_seed(seed)
 
 
 def main():
@@ -181,23 +197,31 @@ def main():
     ap.add_argument("--out", default=None, help="output dir; default runs/<task_id>_<ts>")
     ap.add_argument("--max-new-tokens", type=int, default=384)
     ap.add_argument("--enable-thinking", action="store_true",
-                    help="Qwen3 reasoning mode. Default off — thinking eats budget "
-                         "before tool calls and reduces tokens/sec of useful output.")
+                    help="Qwen3 reasoning mode. Default off.")
+    ap.add_argument("--seed", type=int, default=0,
+                    help="RNG seed. Different seeds under sampling give different rollouts "
+                         "of the same task; used by the collection driver.")
+    ap.add_argument("--temperature", type=float, default=0.8)
+    ap.add_argument("--greedy", action="store_true",
+                    help="Force do_sample=False. Same rollout every seed.")
     args = ap.parse_args()
 
+    _seed_all(args.seed)
     task = get_task(args.task)
     tok = AutoTokenizer.from_pretrained(args.model)
     mdl = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=DTYPES[args.dtype])
     mdl.to(args.device); mdl.eval()
 
     capture = ResidualCapture(mdl).attach()
-    out_dir = Path(args.out) if args.out else Path("runs") / f"{task.task_id}_{int(time.time())}"
+    out_dir = Path(args.out) if args.out else \
+        Path("runs") / f"{task.task_id}_seed{args.seed}_{int(time.time())}"
     try:
         run_task(task, tok, mdl, capture, out_dir, args.max_new_tokens,
-                 enable_thinking=args.enable_thinking)
+                 enable_thinking=args.enable_thinking,
+                 temperature=args.temperature, do_sample=not args.greedy)
     finally:
         capture.detach()
-    print(f"[done] task={task.task_id}  out={out_dir}")
+    print(f"[done] task={task.task_id}  seed={args.seed}  out={out_dir}")
 
 
 if __name__ == "__main__":
