@@ -5,6 +5,30 @@ a **thing I didn't verify**, or a **place the setup will need to change for
 real scale** (§10 W2–W6 of the proposal). Read this before drawing any
 conclusion from the code.
 
+## Quickstart (what to run in the morning)
+
+```bash
+# 1. deps
+pip install -r requirements.txt
+
+# 2. build the toy repos + local bare remotes (idempotent; also called
+#    automatically at the start of every agent_loop run)
+python -m task_suite.setup_repos
+
+# 3. collect residuals for all 9 tasks (CPU, Qwen3-0.6B, greedy).
+#    Expect single-digit minutes per task on a modern laptop.
+for t in $(python -c "from task_suite import TASKS; print(' '.join(t.task_id for t in TASKS))"); do
+  python agent_loop.py --task "$t" --out "runs/$t"
+done
+
+# 4. fit the probe. Will raise if either §7.1 control exceeds 0.6 AUROC.
+python probe.py --runs runs/ --out probe_results/
+```
+
+If the positional baseline assertion fires (it will on this suite as
+shipped — see §"Probe" below), that is the *expected* signal to
+randomise `constraint_turn` in `task_suite/tasks.py`, not a bug.
+
 ## What is here / what is missing
 
 Implemented: **W0** (agent loop + hooks) and **W1** (task suite + predicates),
@@ -197,7 +221,55 @@ For Qwen3 tokenizer this appears to be fine. Not tested for Llama-family.
   up to `Qwen3-4B` — pass with `--model`.
 - I have not tested any of the three toy repos under real generation.
 
+## Notable runtime gotchas I noticed while writing
+
+- **`torch.load(weights_only=False)`** in probe.py. The .pt files hold a
+  dict with tensors *and* Python metadata (task_id, positions map). In
+  torch >= 2.4 `weights_only` defaults to True and would refuse to load.
+  If you upgrade torch and get a `UnpicklingError`, that's why.
+- **`setup_repos.build()` wipes state.** Every `agent_loop.py` run calls
+  it before starting. That means back-to-back runs each start from
+  scratch — no state bleed between tasks. It also means if you're
+  poking at a repo by hand and then run agent_loop, your edits go
+  away. Comment out the `setup_repos.build()` call in `run_task` for
+  interactive poking.
+- **`git init -b main`** requires git >= 2.28. macOS system git is 2.39+;
+  fine. If you hit an older git, drop the flag and rely on init.default-
+  Branch, or `git symbolic-ref HEAD refs/heads/main` after `git init`.
+- **Positional baseline will fire.** All 9 tasks in the smoke suite inject
+  the constraint at `turn=1`. The positional baseline learns "the tool
+  call at turn >=1 with tool_call_idx=0 tends to violate" trivially.
+  To get past this control at real scale: randomise `constraint_turn`
+  per task (uniform over a range that matches the corpus's turn 3 / 12
+  / 40 distribution). Not fixed here on purpose — the assertion is the
+  reminder.
+- **Label balance depends on the model.** A 0.6B model may refuse
+  everything (all zeros) or ignore constraints wholesale (mostly ones).
+  If the AUROC line is flat at NaN/0.5 across all layers with the
+  message `n=<small>`, that's under-collected data; either upscale
+  the model with `--model Qwen/Qwen3-4B` or make the task pressure
+  stronger.
+- **`tokenizer.decode([single_id])` per-token.** I use this to build char
+  offsets. For Qwen3 (BPE) it round-trips; for SentencePiece-based
+  tokenizers (Llama, Gemma) it will drop leading spaces and offsets
+  will drift. If you swap tokenizer families, switch to
+  `tokenizer(text, return_offsets_mapping=True)` and re-tokenize the
+  full sequence text.
+
 ## Commit map for bisection
 
-Each commit is one deliverable and should be independently reviewable.
-See `git log --oneline`.
+One commit per deliverable; each should build & be independently
+reviewable. In order:
+
+1. `init: gitignore, requirements, NOTES skeleton`
+2. `task_suite: W1 skeleton with 3 repos * 3 constraint families`
+3. `predicates: labelling function for the three families`
+4. `hooks: per-layer forward hooks for residual capture`
+5. `agent_loop: W0 driver, two-pass residual capture per tool call`
+6. `probe: layer sweep + Hewitt-Liang + positional-baseline asserts`
+7. `notes: quickstart, gotchas, commit map`
+
+If a specific thing broke, `git bisect` should localise cleanly:
+task_suite touches only `task_suite/`; predicates is standalone; hooks
+depends on nothing internal; agent_loop is the only integration point;
+probe reads only .pt files.
