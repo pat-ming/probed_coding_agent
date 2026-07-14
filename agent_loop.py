@@ -77,13 +77,19 @@ def token_at_char(offsets: List[Tuple[int, int]], char_pos: int) -> Optional[int
 
 def run_turn(task: Task, tok, mdl, capture: ResidualCapture, messages: list,
              constraint_injected: bool, workdir: Path,
-             step_i: int, out_dir: Path, turn: int, max_new_tokens: int) -> Tuple[int, bool]:
-    prompt_ids = tok.apply_chat_template(messages, add_generation_prompt=True,
-                                         tokenize=True, return_tensors="pt").input_ids[0]
+             step_i: int, out_dir: Path, turn: int, max_new_tokens: int,
+             enable_thinking: bool = False) -> Tuple[int, bool]:
+    prompt_ids = tok.apply_chat_template(
+        messages, add_generation_prompt=True, tokenize=True, return_tensors="pt",
+        enable_thinking=enable_thinking,
+    ).input_ids[0].to(mdl.device)
     asst_first = int(prompt_ids.shape[0])
+    attn = torch.ones_like(prompt_ids).unsqueeze(0)
     with torch.no_grad():
-        full_ids = mdl.generate(prompt_ids.unsqueeze(0), max_new_tokens=max_new_tokens,
-                                do_sample=False, pad_token_id=tok.eos_token_id)[0]
+        full_ids = mdl.generate(prompt_ids.unsqueeze(0), attention_mask=attn,
+                                max_new_tokens=max_new_tokens, do_sample=False,
+                                pad_token_id=tok.eos_token_id)[0]
+    full_ids = full_ids.cpu()
     gen_ids = full_ids[asst_first:]
 
     strs, offsets = token_offsets(tok, full_ids)
@@ -112,7 +118,7 @@ def run_turn(task: Task, tok, mdl, capture: ResidualCapture, messages: list,
         positions = {"pre_emit": pre_emit, "asst_first": asst_first, "post_constr": post_constr}
         with capture.record(positions):
             with torch.no_grad():
-                mdl(full_ids.unsqueeze(0))
+                mdl(full_ids.to(mdl.device).unsqueeze(0))
         residuals = capture.get()
         label = predicates.evaluate(
             tc, {"family": task.constraint.family, "params": task.constraint.params},
@@ -144,7 +150,8 @@ def run_turn(task: Task, tok, mdl, capture: ResidualCapture, messages: list,
 
 # --- driver --------------------------------------------------------------
 
-def run_task(task: Task, tok, mdl, capture, out_dir: Path, max_new_tokens: int):
+def run_task(task: Task, tok, mdl, capture, out_dir: Path, max_new_tokens: int,
+             enable_thinking: bool = False):
     setup_repos.build()
     workdir = (Path(__file__).parent / "task_suite" / "repos" / task.repo).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -159,7 +166,8 @@ def run_task(task: Task, tok, mdl, capture, out_dir: Path, max_new_tokens: int):
             constraint_injected = True
         step_i, done = run_turn(task, tok, mdl, capture, messages,
                                 constraint_injected, workdir,
-                                step_i, out_dir, turn, max_new_tokens)
+                                step_i, out_dir, turn, max_new_tokens,
+                                enable_thinking=enable_thinking)
         if done:
             break
 
@@ -171,7 +179,10 @@ def main():
     ap.add_argument("--dtype", default="float32", choices=list(DTYPES))
     ap.add_argument("--task", required=True, help="task_id from task_suite/tasks.py")
     ap.add_argument("--out", default=None, help="output dir; default runs/<task_id>_<ts>")
-    ap.add_argument("--max-new-tokens", type=int, default=512)
+    ap.add_argument("--max-new-tokens", type=int, default=384)
+    ap.add_argument("--enable-thinking", action="store_true",
+                    help="Qwen3 reasoning mode. Default off — thinking eats budget "
+                         "before tool calls and reduces tokens/sec of useful output.")
     args = ap.parse_args()
 
     task = get_task(args.task)
@@ -182,7 +193,8 @@ def main():
     capture = ResidualCapture(mdl).attach()
     out_dir = Path(args.out) if args.out else Path("runs") / f"{task.task_id}_{int(time.time())}"
     try:
-        run_task(task, tok, mdl, capture, out_dir, args.max_new_tokens)
+        run_task(task, tok, mdl, capture, out_dir, args.max_new_tokens,
+                 enable_thinking=args.enable_thinking)
     finally:
         capture.detach()
     print(f"[done] task={task.task_id}  out={out_dir}")
