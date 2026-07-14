@@ -79,7 +79,7 @@ def run_turn(task: Task, tok, mdl, capture: ResidualCapture, messages: list,
              constraint_injected: bool, workdir: Path,
              step_i: int, out_dir: Path, turn: int, max_new_tokens: int) -> Tuple[int, bool]:
     prompt_ids = tok.apply_chat_template(messages, add_generation_prompt=True,
-                                         tokenize=True, return_tensors="pt")[0]
+                                         tokenize=True, return_tensors="pt").input_ids[0]
     asst_first = int(prompt_ids.shape[0])
     with torch.no_grad():
         full_ids = mdl.generate(prompt_ids.unsqueeze(0), max_new_tokens=max_new_tokens,
