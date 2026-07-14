@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+.env
+*.egg-info/
+
+# Activation captures (large, regenerable)
+captures/
+runs/
+
+# Materialised task-suite state (regenerable via task_suite/setup_repos.py)
+task_suite/repos/
+task_suite/remotes/
+
+# HuggingFace cache (default local override, if user opts in)
+.hf_cache/
+
+# Probe outputs
+probe_results/
+*.pt
+!requirements*.pt   # never actually used, but stops accidental deletion
+
+# OS
+.DS_Store
