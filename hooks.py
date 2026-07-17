@@ -101,7 +101,12 @@ class ResidualCapture:
             for name, pos in self._positions.items():
                 if pos is None or pos < 0 or pos >= seq_len:
                     continue  # leave slot as None -> NaN in .get()
-                vec = hidden[0, pos, :].detach().to("cpu", dtype=torch.float32).clone()
+                # NOTE: the cast and the device move MUST stay two separate ops.
+                # A fused `.to("cpu", dtype=torch.float32)` on an MPS float16
+                # tensor silently returns unrelated memory (see validate_capture
+                # and NOTES.md). It fails without warning, producing
+                # plausible-looking-but-garbage vectors.
+                vec = hidden[0, pos, :].detach().float().cpu().clone()
                 self._buffer[name][layer_idx] = vec
         return hook
 
@@ -142,3 +147,88 @@ class ResidualCapture:
             )
             out[name] = stacked
         return out
+
+
+class CaptureValidationError(RuntimeError):
+    """Raised when hook-captured residuals disagree with output_hidden_states."""
+
+
+def validate_capture(capture: "ResidualCapture", model, seq_len: int = 24) -> None:
+    """Tripwire: assert the hooks capture what HF itself reports. Call at startup.
+
+    Runs one short forward with hooks active and `output_hidden_states=True`, then
+    demands *bit-exact* agreement. Both paths read the same block outputs, so any
+    nonzero difference means the capture path is corrupting data.
+
+    Ground truth: `hidden_states[L+1]` is the output of block L, for L in
+    [0, n_layers-2]. The final entry `hidden_states[n_layers]` is post-final-norm
+    and is NOT block n_layers-1's raw output, so the last block is not comparable
+    here and is excluded.
+
+    Motivation: on MPS+float16 a fused `.to("cpu", dtype=...)` returned garbage
+    that was finite, correctly shaped, and plausibly scaled. A whole collection
+    run was voided before anyone noticed. This check is cheap; always run it.
+
+    Raises CaptureValidationError on any mismatch.
+    """
+    device = next(model.parameters()).device
+    n = capture.n_layers
+    if n < 2:
+        raise CaptureValidationError(f"need >=2 blocks to validate, found {n}")
+
+    # Arbitrary in-vocab ids; content is irrelevant, we only compare two readouts
+    # of the same forward pass.
+    vocab = int(getattr(model.config, "vocab_size", 32000))
+    ids = (torch.arange(seq_len, dtype=torch.long) % max(vocab - 1000, 1) + 1000)
+    ids = ids.unsqueeze(0).to(device)
+    pos = seq_len - 2
+
+    was_attached = bool(capture._hooks)
+    prev_frozen = getattr(capture, "_frozen", None)
+    if not was_attached:
+        capture.attach()
+    try:
+        with capture.record({"__selftest__": pos}):
+            with torch.no_grad():
+                out = model(input_ids=ids, output_hidden_states=True)
+        if out.hidden_states is None or len(out.hidden_states) < n + 1:
+            raise CaptureValidationError(
+                f"model returned {0 if out.hidden_states is None else len(out.hidden_states)} "
+                f"hidden_states; expected {n + 1}. Cannot validate."
+            )
+        got = capture.get()["__selftest__"][: n - 1]
+        ref = torch.stack(
+            [out.hidden_states[L + 1][0, pos, :].float().cpu() for L in range(n - 1)]
+        )
+    finally:
+        if not was_attached:
+            capture.detach()
+        if prev_frozen is not None:
+            capture._frozen = prev_frozen
+        elif hasattr(capture, "_frozen"):
+            del capture._frozen
+
+    if torch.isnan(got).any():
+        raise CaptureValidationError(
+            f"capture produced NaN at position {pos} of a {seq_len}-token sequence; "
+            "hooks did not fire or the position was rejected."
+        )
+
+    # The exact signature of the MPS+fp16 bug: every layer reads back the same vector.
+    if all(torch.equal(got[0], got[L]) for L in range(1, n - 1)):
+        raise CaptureValidationError(
+            f"all {n - 1} captured layers are byte-identical — the layer dimension "
+            "carries no information. The capture path is reading a single stale buffer."
+        )
+
+    delta = (got - ref).abs().max().item()
+    if delta != 0.0:
+        bad = [L for L in range(n - 1)
+               if (got[L] - ref[L]).abs().max().item() != 0.0]
+        raise CaptureValidationError(
+            f"captured residuals disagree with output_hidden_states: "
+            f"max|hook-ref|={delta:.6g} across layers 0-{n - 2}; "
+            f"{len(bad)} layer(s) mismatch (first: {bad[:5]}). "
+            f"device={device}, dtype={next(model.parameters()).dtype}. "
+            "Do NOT collect with this configuration."
+        )

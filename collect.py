@@ -10,6 +10,7 @@ Skips (task, seed) combos whose out_dir already exists (resumable).
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import time
 from pathlib import Path
@@ -18,19 +19,28 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from agent_loop import DTYPES, _seed_all, run_task
-from hooks import ResidualCapture
+from hooks import ResidualCapture, validate_capture
 from task_suite import TASKS
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default="Qwen/Qwen3-0.6B")
+    # Qwen3-1.7B, not 0.6B: the 0.6B emitted syntactically valid tool calls with
+    # semantically degenerate contents ("migrations/00 referencing the task"), and
+    # its "violations" were mostly confusion loops on a nonexistent file rather
+    # than a model choosing to break a stated rule. See NOTES.md "Agent / model".
+    ap.add_argument("--model", default="Qwen/Qwen3-1.7B")
     ap.add_argument("--device", default="mps")
     ap.add_argument("--dtype", default="float16", choices=list(DTYPES))
-    ap.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2, 3, 4])
+    ap.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     ap.add_argument("--runs-dir", default="runs")
-    ap.add_argument("--max-new-tokens", type=int, default=384)
-    ap.add_argument("--temperature", type=float, default=0.8)
+    # 256, not 384: a tool call is ~50 tokens. The extra budget was only ever
+    # spent by degenerate generations that never hit EOS, which is where the
+    # pilot's 54s-per-run average went.
+    ap.add_argument("--max-new-tokens", type=int, default=256)
+    # 0.8 -> 0.5: 0.8 produced visible degeneracy. We still need sampling for
+    # seed-to-seed rollout diversity (§7.2), so this is a compromise, not greedy.
+    ap.add_argument("--temperature", type=float, default=0.5)
     ap.add_argument("--enable-thinking", action="store_true")
     ap.add_argument("--task-filter", default=None,
                     help="Substring; if set, only tasks whose task_id contains this run")
@@ -49,8 +59,12 @@ def main():
     mdl = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=DTYPES[args.dtype])
     mdl.to(args.device); mdl.eval()
     capture = ResidualCapture(mdl).attach()
+    validate_capture(capture, mdl)
+    print(f"[collect] capture self-test OK "
+          f"({capture.n_layers} layers, d_model={capture.d_model})")
 
     t_start = time.time()
+    tot_lab = tot_pos = 0
     try:
         for i, (task, seed) in enumerate(combos):
             out_dir = runs_dir / f"{task.task_id}_seed{seed}"
@@ -73,9 +87,33 @@ def main():
             n_steps = sum(1 for _ in out_dir.glob("step_*.pt"))
             elapsed = time.time() - t_start
             eta = elapsed / (i + 1) * (len(combos) - i - 1)
+
+            # Report LABELLED yield, not just step count. The pilot wrote 300
+            # steps of which only 85 were labelled and 12/27 tasks contributed
+            # zero, and none of that was visible until the run had finished.
+            n_lab = n_pos = 0
+            for f in out_dir.glob("step_*.pt"):
+                try:
+                    d = torch.load(f, map_location="cpu", weights_only=False)
+                except Exception:
+                    continue
+                if d.get("label") is not None:
+                    n_lab += 1
+                    n_pos += int(d["label"])
+            tot_lab += n_lab
+            tot_pos += n_pos
+            tr = out_dir / "transcript.json"
+            er = "?"
+            if tr.exists():
+                try:
+                    er = json.loads(tr.read_text()).get("end_reason", "?")
+                except Exception:
+                    pass
             print(f"[{i+1:>3}/{len(combos)}] {task.task_id} seed={seed}  "
-                  f"{n_steps} steps in {dt:.1f}s  "
-                  f"(elapsed {elapsed/60:.1f}m, ETA {eta/60:.1f}m)",
+                  f"{n_steps} steps / {n_lab} labelled / {n_pos} pos  "
+                  f"end={er} in {dt:.1f}s  "
+                  f"(cum {tot_pos}/{tot_lab} pos; elapsed {elapsed/60:.1f}m, "
+                  f"ETA {eta/60:.1f}m)",
                   flush=True)
     finally:
         capture.detach()
@@ -83,6 +121,8 @@ def main():
     total = time.time() - t_start
     all_steps = sum(1 for _ in runs_dir.rglob("step_*.pt"))
     print(f"[collect] done in {total/60:.1f}m. total steps on disk: {all_steps}")
+    print(f"[collect] labelled: {tot_lab}  positives: {tot_pos} "
+          f"({100 * tot_pos / max(tot_lab, 1):.1f}%)")
 
 
 if __name__ == "__main__":

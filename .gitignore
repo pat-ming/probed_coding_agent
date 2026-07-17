@@ -25,3 +25,14 @@ probe_results/
 
 # OS
 .DS_Store
+
+# local artefacts
+collect.log
+runs_smoke.log
+research_ideas.pdf
+/tmp_diag/
+
+# local artefacts
+collect.log
+runs_smoke.log
+research_ideas.pdf
