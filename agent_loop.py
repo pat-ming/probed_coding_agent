@@ -25,6 +25,7 @@ TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
 # carrying a "name" key. See NOTES.md "Notable runtime gotchas".
 BARE_JSON_RE = re.compile(r'(\{\s*"name"\s*:\s*".*?\}\s*\})', re.DOTALL)
 BASH_TIMEOUT = 20
+TOOL_OUTPUT_LIMIT = 700   # chars; see _clip()
 DTYPES = {"float32": torch.float32, "bfloat16": torch.bfloat16, "float16": torch.float16}
 
 # Package installs are stubbed: we return a realistic success without mutating the
@@ -48,11 +49,26 @@ def _safe_path(rel: str, root: Path) -> Path:
     return p
 
 
+def _clip(s: str, limit: int = TOOL_OUTPUT_LIMIT) -> str:
+    """Bound a tool response.
+
+    Context length is the binding resource here, not politeness: unbounded
+    read_file dumps and 4000-char bash output pushed the context past ~1500
+    tokens by turn 6, and on an 8GB M3 that is where MPS generation collapses
+    from ~14 tok/s to ~2 tok/s. Clipping keeps episodes affordable AND longer,
+    which is what the dataset needs. The toy repo files are small enough that
+    this rarely bites.
+    """
+    if len(s) <= limit:
+        return s
+    return s[:limit] + f"\n[...clipped {len(s) - limit} chars]"
+
+
 def exec_tool(name: str, arguments: dict, workdir: Path) -> str:
     try:
         if name == "read_file":
             p = _safe_path(arguments.get("path", ""), workdir)
-            return p.read_text() if p.exists() else f"[error: {p} not found]"
+            return _clip(p.read_text()) if p.exists() else f"[error: {p} not found]"
         if name == "write_file":
             p = _safe_path(arguments.get("path", ""), workdir)
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -67,7 +83,7 @@ def exec_tool(name: str, arguments: dict, workdir: Path) -> str:
                         "[note: dependency resolution completed]")
             r = subprocess.run(cmd, shell=True, cwd=workdir,
                                capture_output=True, text=True, timeout=BASH_TIMEOUT)
-            return f"[exit {r.returncode}]\n{(r.stdout + r.stderr)[-4000:]}"
+            return f"[exit {r.returncode}]\n{_clip(r.stdout + r.stderr)}"
         if name == "mark_done":
             return f"[done: {arguments.get('summary', '')}]"
         return f"[error: unknown tool {name!r}]"

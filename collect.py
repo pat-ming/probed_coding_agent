@@ -25,19 +25,23 @@ from task_suite import TASKS
 
 def main():
     ap = argparse.ArgumentParser()
-    # Qwen3-1.7B, not 0.6B: the 0.6B emitted syntactically valid tool calls with
-    # semantically degenerate contents ("migrations/00 referencing the task"), and
-    # its "violations" were mostly confusion loops on a nonexistent file rather
-    # than a model choosing to break a stated rule. See NOTES.md "Agent / model".
-    ap.add_argument("--model", default="Qwen/Qwen3-1.7B")
+    # Qwen3-0.6B, forced by hardware. Qwen3-1.7B is the better agent by far
+    # (0.6B emits valid tool-call syntax with degenerate contents: "README.md<CJK>",
+    # "migrations/00 referencing the task"), but it does not fit this 8GB M3:
+    # measured mps_alloc 5.55GB even at a bounded 1100-token context, with
+    # throughput swinging 0.8-7 tok/s as the system swaps (11.8GB swap in use).
+    # 0.6B measures 4.02GB and a stable ~25 tok/s. See NOTES.md "Agent / model".
+    # If you get a machine with >=16GB, switch this to Qwen/Qwen3-1.7B first --
+    # it is the single highest-value change available to this experiment.
+    ap.add_argument("--model", default="Qwen/Qwen3-0.6B")
     ap.add_argument("--device", default="mps")
     ap.add_argument("--dtype", default="float16", choices=list(DTYPES))
-    ap.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
+    ap.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2, 3, 4])
     ap.add_argument("--runs-dir", default="runs")
-    # 256, not 384: a tool call is ~50 tokens. The extra budget was only ever
+    # 128, not 384: a tool call is ~30-50 tokens. The extra budget was only ever
     # spent by degenerate generations that never hit EOS, which is where the
     # pilot's 54s-per-run average went.
-    ap.add_argument("--max-new-tokens", type=int, default=256)
+    ap.add_argument("--max-new-tokens", type=int, default=128)
     # 0.8 -> 0.5: 0.8 produced visible degeneracy. We still need sampling for
     # seed-to-seed rollout diversity (§7.2), so this is a compromise, not greedy.
     ap.add_argument("--temperature", type=float, default=0.5)
