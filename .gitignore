@@ -7,35 +7,33 @@ venv/
 .env
 *.egg-info/
 
-# Activation captures (large, regenerable)
+# Activation captures — large and fully regenerable via collect.py
 captures/
 runs/
+_void_runs_*/          # quarantined bad collections (see NOTES.md post-mortem)
+*.pt
 
-# Materialised task-suite state (regenerable via task_suite/setup_repos.py)
+# Materialised task-suite state — regenerable via `python -m task_suite.setup_repos`
 task_suite/repos/
 task_suite/remotes/
 
-# HuggingFace cache (default local override, if user opts in)
+# Probe outputs — regenerable via probe.py
+probe_results/
+
+# HuggingFace cache (only if a local override is opted into)
 .hf_cache/
 
-# Probe outputs
-probe_results/
-*.pt
-!requirements*.pt   # never actually used, but stops accidental deletion
+# Run logs and scratch
+collect.log
+collect_v2.log
+runs_smoke.log
+/tmp_diag/
+
+# Source proposal — not ours to redistribute
+research_ideas.pdf
+
+# Claude Code: share settings.json (project safety rules), keep local overrides private
+.claude/settings.local.json
 
 # OS
 .DS_Store
-
-# local artefacts
-collect.log
-runs_smoke.log
-research_ideas.pdf
-/tmp_diag/
-
-# local artefacts
-collect.log
-runs_smoke.log
-research_ideas.pdf
-_void_runs_20260716/
-collect_v2.log
-/tmp_diag/
